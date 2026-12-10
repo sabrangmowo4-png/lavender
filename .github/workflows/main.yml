@@ -2666,6 +2666,11 @@ jobs:
 
       - name: Build kernel
         working-directory: kernel
+        # Nilai input dilewatkan lewat env (bukan ${{ }} di dalam run): blok run yang memuat ekspresi dibatasi 21000 karakter.
+        env:
+          IN_DEFCONFIG: ${{ inputs.defconfig }}
+          IN_KERNEL_NAME: ${{ inputs.kernel_name }}
+          IN_DISABLE_PANIC: ${{ inputs.disable_kernel_panic }}
         run: |
           set -eo pipefail
           export CCACHE_DIR="$HOME/.ccache"
@@ -2696,7 +2701,7 @@ jobs:
             "KCFLAGS=-Wno-unused-function -Wno-unused-variable"
             "HOSTCFLAGS=-Wno-incompatible-pointer-types-discards-qualifiers"
           )
-          make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}" 2>&1 | tee ../build.log
+          make "${MAKE_ARGS[@]}" "$IN_DEFCONFIG" 2>&1 | tee ../build.log
 
           echo "== Defconfig tree (SEBELUM diubah workflow): LTO / MEMCG / PSI =="
           grep -E '^(# )?CONFIG_(LTO[A-Z_]*|THINLTO|POLLY_CLANG|MEMCG[A-Z_]*|PSI|MODULES|KPROBES|FTRACE|TRACEPOINTS)[= ]' out/.config || echo "(tidak ada opsi terkait di defconfig)"
@@ -2704,7 +2709,7 @@ jobs:
           # --- Nama kernel: pertahankan CONFIG_LOCALVERSION dari defconfig tree, lalu tambah "-<kernel_name>" ---
           # (contoh: -San-Kernel-Aegis-R1.1.108 + -xKaizen). uname -r terbaca di manager & Info ponsel.
           BASE_LV="$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' out/.config | head -1)"
-          KERNEL_LOCALVERSION="${BASE_LV}-${{ inputs.kernel_name }}"
+          KERNEL_LOCALVERSION="${BASE_LV}-${IN_KERNEL_NAME}"
           echo "KERNEL_LOCALVERSION=${KERNEL_LOCALVERSION}" >> "$GITHUB_ENV"
           echo "::notice::LOCALVERSION defconfig '${BASE_LV}' -> '${KERNEL_LOCALVERSION}'"
           scripts/config --file out/.config \
@@ -2861,7 +2866,7 @@ jobs:
           # --- Kernel panic: default tree -> nilai sysctl awal setelah boot (dibaca aplikasi LSpeed dll.) ---
           echo "== Opsi panic di defconfig tree (SEBELUM diubah workflow) =="
           grep -E '^(# )?CONFIG_(PANIC_ON_OOPS(_VALUE)?|PANIC_TIMEOUT|BOOTPARAM_SOFTLOCKUP_PANIC(_VALUE)?|BOOTPARAM_HUNG_TASK_PANIC(_VALUE)?|BOOTPARAM_HARDLOCKUP_PANIC(_VALUE)?|DEBUG_BUGVERBOSE)[= ]' out/.config || echo "(tidak ada)"
-          if [ "${{ inputs.disable_kernel_panic }}" = "true" ]; then
+          if [ "$IN_DISABLE_PANIC" = "true" ]; then
             scripts/config --file out/.config \
               -d PANIC_ON_OOPS --set-val PANIC_ON_OOPS_VALUE 0 --set-val PANIC_TIMEOUT 0 \
               -d BOOTPARAM_SOFTLOCKUP_PANIC -d BOOTPARAM_HUNG_TASK_PANIC -d BOOTPARAM_HARDLOCKUP_PANIC
