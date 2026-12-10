@@ -1,4 +1,4 @@
-name: Lavender Kernel 4.19 - BakaSU + NoMount + CIP
+name: Lavender Kernel 4.19 - BakaSU + NoMount + CIP + BBR + BORE + Maple
 
 # Simpan file ini di: .github/workflows/bakasu-lavender.yml
 # Versi LAVENDER (Redmi Note 7, SDM660) dari workflow whyred BakaSU 35307: sumber, BakaSU (dca70aefe5dc / 35307), SUSFS Jack, NoMount, CIP, Maya, clang 24.0.1
@@ -44,6 +44,8 @@ name: Lavender Kernel 4.19 - BakaSU + NoMount + CIP
 #               lalu bump localversion-st dan cherry-pick 3 commit Maya Kernel.
 # Toolchain   : AOSP Clang r639965 (clang 24.0.1). LTO mengikuti input lto_mode (default full, fallback otomatis).
 # Tree source TIDAK boleh membawa root/SUSFS bawaan: workflow berhenti jika terdeteksi.
+# Maple I/O  : scheduler blk-mq "maple" (block/maple-iosched.c, tertanam di file ini), dibangun built-in; opsional jadi default.
+#               Kerangka API disesuaikan otomatis dengan block/mq-deadline.c milik tree; kompilasi diuji cepat sebelum build penuh.
 
 on:
   workflow_dispatch:
@@ -132,6 +134,22 @@ on:
         description: "Matikan panic otomatis bawaan kernel (PANIC_ON_OOPS, PANIC_TIMEOUT, softlockup/hung-task/hardlockup panic). Dengan ini aplikasi tweak (mis. LSpeed > Kernel panic) tidak lagi membaca kernel sebagai 'panic menyala' setelah reboot. Matikan input ini bila ingin kernel tetap panic/reboot sendiri saat oops (untuk debug, ramoops)."
         type: boolean
         default: false
+      enable_bbr:
+        description: "Aktifkan TCP BBR (built-in) + fq qdisc dan jadikan congestion control default. Build berhenti bila BBR ditolak Kconfig."
+        type: boolean
+        default: true
+      enable_bore:
+        description: "Pastikan scheduler BORE aktif (CONFIG_SCHED_BORE bila ada di Kconfig tree) dan diverifikasi di .config. Build berhenti bila source tidak membawa BORE."
+        type: boolean
+        default: true
+      enable_maple:
+        description: "Porting Maple I/O scheduler (blk-mq) sebagai CONFIG_IOSCHED_MAPLE built-in. Build berhenti bila tidak cocok dengan API block layer tree."
+        type: boolean
+        default: true
+      maple_default:
+        description: "Jadikan maple scheduler default (CONFIG_DEFAULT_IOSCHED=maple). Mati = maple hanya bisa dipilih lewat /sys/block/*/queue/scheduler."
+        type: boolean
+        default: true
       release:
         description: "Upload zip ke GitHub Release?"
         type: boolean
@@ -182,6 +200,10 @@ env:
   KSU_MANAGER_CERT_SIZE: "0x377"
   KSU_MANAGER_CERT_SHA256: "d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64"
   ENABLE_MEMCG_PSI: ${{ inputs.enable_memcg_psi == true && 'true' || 'false' }}
+  BBR_ENABLE: ${{ inputs.enable_bbr == false && 'false' || 'true' }}
+  BORE_ENABLE: ${{ inputs.enable_bore == false && 'false' || 'true' }}
+  MAPLE_ENABLE: ${{ inputs.enable_maple == false && 'false' || 'true' }}
+  MAPLE_DEFAULT: ${{ inputs.maple_default == false && 'false' || 'true' }}
 
   # --- Upstream CIP (merge ke tree sebelum patch lain) ---
   CIP_MERGE: ${{ inputs.merge_cip == false && 'false' || 'true' }}
@@ -2016,6 +2038,610 @@ jobs:
           fi
           free -h
 
+      - name: Porting Maple I/O scheduler (blk-mq, kernel 4.19)
+        if: ${{ env.MAPLE_ENABLE == 'true' }}
+        working-directory: kernel
+        run: |
+          set -eo pipefail
+          # Tree ini hanya membangun scheduler blk-mq (kyber/bfq); scheduler legacy (noop/deadline/cfq) tidak ikut dikompilasi.
+          # Karena itu Maple ditulis sebagai scheduler blk-mq, memakai kerangka API yang sama dengan block/mq-deadline.c tree ini.
+          test -f block/mq-deadline.c || { echo "::error::block/mq-deadline.c tidak ada di tree; tidak ada acuan API blk-mq untuk Maple"; ls block | head -80; exit 1; }
+          test -f block/Kconfig.iosched || { echo "::error::block/Kconfig.iosched tidak ada"; exit 1; }
+          cat > block/maple-iosched.c <<'MAPLE_C_EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /*
+           * Maple I/O scheduler (blk-mq edition) untuk kernel 4.19.
+           *
+           * Kebijakan: request dibagi 4 kelas (sync read, sync write, async read,
+           * async write). Kelas sync selalu didahulukan, tetapi kelas async dijamin
+           * mendapat giliran setelah 'async_starved' kali sync dilayani. Di dalam
+           * kelas yang sama, read didahulukan atas write (dibatasi 'writes_starved'),
+           * request diurutkan menurut sektor (rb-tree) dan dilayani per batch
+           * 'fifo_batch'; request yang melewati batas waktu FIFO-nya didahulukan.
+           * Kerangka API mengikuti block/mq-deadline.c milik tree ini.
+           */
+          #include <linux/kernel.h>
+          #include <linux/fs.h>
+          #include <linux/blkdev.h>
+          #include <linux/blk-mq.h>
+          #include <linux/elevator.h>
+          #include <linux/bio.h>
+          #include <linux/module.h>
+          #include <linux/slab.h>
+          #include <linux/init.h>
+          #include <linux/compiler.h>
+          #include <linux/rbtree.h>
+
+          #include "blk.h"
+          #include "blk-mq.h"
+          #include "blk-mq-tag.h"
+          #include "blk-mq-sched.h"
+
+          enum {
+          	MAPLE_SYNC_READ = 0,
+          	MAPLE_SYNC_WRITE = 1,
+          	MAPLE_ASYNC_READ = 2,
+          	MAPLE_ASYNC_WRITE = 3,
+          	MAPLE_NR_CLASSES = 4,
+          };
+
+          /* default dalam milidetik */
+          static const int maple_default_expire_ms[MAPLE_NR_CLASSES] = {
+          	350, 550, 500, 1000,
+          };
+          static const int maple_default_fifo_batch = 16;
+          static const int maple_default_writes_starved = 4;
+          static const int maple_default_async_starved = 3;
+
+          struct maple_data {
+          	struct rb_root sort_list[MAPLE_NR_CLASSES];
+          	struct list_head fifo_list[MAPLE_NR_CLASSES];
+          	struct request *next_rq[MAPLE_NR_CLASSES];
+          	struct list_head dispatch;
+
+          	int cur;
+          	unsigned int batching;
+          	unsigned int starved;
+          	unsigned int async_cnt;
+
+          	int fifo_expire[MAPLE_NR_CLASSES];	/* jiffies */
+          	int fifo_batch;
+          	int writes_starved;
+          	int async_starved;
+          	int front_merges;
+
+          	spinlock_t lock;
+          };
+
+          static inline int maple_class(struct request *rq)
+          {
+          	return (op_is_sync(rq->cmd_flags) ? 0 : 2) +
+          		(rq_data_dir(rq) == WRITE ? 1 : 0);
+          }
+
+          static inline int maple_bio_class(struct bio *bio)
+          {
+          	return (op_is_sync(bio->bi_opf) ? 0 : 2) +
+          		(bio_data_dir(bio) == WRITE ? 1 : 0);
+          }
+
+          static inline struct request *maple_latter_request(struct request *rq)
+          {
+          	struct rb_node *node = rb_next(&rq->rb_node);
+
+          	if (node)
+          		return rb_entry(node, struct request, rb_node);
+          	return NULL;
+          }
+
+          static void maple_add_rq_rb(struct maple_data *md, struct request *rq)
+          {
+          	elv_rb_add(&md->sort_list[maple_class(rq)], rq);
+          }
+
+          static void maple_del_rq_rb(struct maple_data *md, struct request *rq)
+          {
+          	int idx = maple_class(rq);
+
+          	if (md->next_rq[idx] == rq)
+          		md->next_rq[idx] = maple_latter_request(rq);
+
+          	elv_rb_del(&md->sort_list[idx], rq);
+          }
+
+          static void maple_remove_request(struct request_queue *q,
+          				 struct maple_data *md, struct request *rq)
+          {
+          	list_del_init(&rq->queuelist);
+
+          	if (!RB_EMPTY_NODE(&rq->rb_node))
+          		maple_del_rq_rb(md, rq);
+
+          	elv_rqhash_del(q, rq);
+          	if (q->last_merge == rq)
+          		q->last_merge = NULL;
+          }
+
+          static void maple_move_request(struct maple_data *md, struct request *rq)
+          {
+          	md->next_rq[maple_class(rq)] = maple_latter_request(rq);
+          	maple_remove_request(rq->q, md, rq);
+          }
+
+          static void maple_request_merged(struct request_queue *q, struct request *req,
+          				 enum elv_merge type)
+          {
+          	struct maple_data *md = q->elevator->elevator_data;
+
+          	if (type == ELEVATOR_FRONT_MERGE) {
+          		maple_del_rq_rb(md, req);
+          		maple_add_rq_rb(md, req);
+          	}
+          }
+
+          static void maple_merged_requests(struct request_queue *q, struct request *req,
+          				  struct request *next)
+          {
+          	/* pindahkan posisi FIFO hanya bila satu kelas */
+          	if (!list_empty(&req->queuelist) && !list_empty(&next->queuelist) &&
+          	    maple_class(req) == maple_class(next)) {
+          		if (time_before((unsigned long)next->fifo_time,
+          				(unsigned long)req->fifo_time)) {
+          			list_move(&req->queuelist, &next->queuelist);
+          			req->fifo_time = next->fifo_time;
+          		}
+          	}
+
+          	maple_remove_request(q, q->elevator->elevator_data, next);
+          }
+
+          static int maple_request_merge(struct request_queue *q, struct request **rq,
+          			       struct bio *bio)
+          {
+          	struct maple_data *md = q->elevator->elevator_data;
+          	struct request *__rq;
+
+          	if (!md->front_merges)
+          		return ELEVATOR_NO_MERGE;
+
+          	__rq = elv_rb_find(&md->sort_list[maple_bio_class(bio)],
+          			   bio_end_sector(bio));
+          	if (__rq && elv_bio_merge_ok(__rq, bio)) {
+          		*rq = __rq;
+          		return ELEVATOR_FRONT_MERGE;
+          	}
+
+          	return ELEVATOR_NO_MERGE;
+          }
+
+          static bool maple_bio_merge(struct blk_mq_hw_ctx *hctx, struct bio *bio)
+          {
+          	struct request_queue *q = hctx->queue;
+          	struct maple_data *md = q->elevator->elevator_data;
+          	struct request *free = NULL;
+          	bool ret;
+
+          	spin_lock(&md->lock);
+          	ret = blk_mq_sched_try_merge(q, bio, &free);
+          	spin_unlock(&md->lock);
+
+          	if (free)
+          		blk_mq_free_request(free);
+
+          	return ret;
+          }
+
+          static void maple_insert_request(struct blk_mq_hw_ctx *hctx,
+          				 struct request *rq, bool at_head)
+          {
+          	struct request_queue *q = hctx->queue;
+          	struct maple_data *md = q->elevator->elevator_data;
+          	const int idx = maple_class(rq);
+
+          	if (blk_mq_sched_try_insert_merge(q, rq))
+          		return;
+
+          	/*MAPLE_REQUEST_INSERTED*/
+
+          	if (at_head || blk_rq_is_passthrough(rq)) {
+          		if (at_head)
+          			list_add(&rq->queuelist, &md->dispatch);
+          		else
+          			list_add_tail(&rq->queuelist, &md->dispatch);
+          	} else {
+          		maple_add_rq_rb(md, rq);
+
+          		if (rq_mergeable(rq)) {
+          			elv_rqhash_add(q, rq);
+          			if (!q->last_merge)
+          				q->last_merge = rq;
+          		}
+
+          		rq->fifo_time = jiffies + md->fifo_expire[idx];
+          		list_add_tail(&rq->queuelist, &md->fifo_list[idx]);
+          	}
+          }
+
+          static void maple_insert_requests(struct blk_mq_hw_ctx *hctx,
+          				  struct list_head *list, bool at_head)
+          {
+          	struct request_queue *q = hctx->queue;
+          	struct maple_data *md = q->elevator->elevator_data;
+
+          	spin_lock(&md->lock);
+          	while (!list_empty(list)) {
+          		struct request *rq;
+
+          		rq = list_first_entry(list, struct request, queuelist);
+          		list_del_init(&rq->queuelist);
+          		maple_insert_request(hctx, rq, at_head);
+          	}
+          	spin_unlock(&md->lock);
+          }
+
+          static bool maple_check_fifo(struct maple_data *md, int idx)
+          {
+          	struct request *rq = list_first_entry(&md->fifo_list[idx],
+          					      struct request, queuelist);
+
+          	return time_after_eq(jiffies, (unsigned long)rq->fifo_time);
+          }
+
+          /* pilih kelas (0..3) yang dilayani berikutnya, -1 bila kosong */
+          static int maple_pick_class(struct maple_data *md)
+          {
+          	bool sync_r = !list_empty(&md->fifo_list[MAPLE_SYNC_READ]);
+          	bool sync_w = !list_empty(&md->fifo_list[MAPLE_SYNC_WRITE]);
+          	bool async_r = !list_empty(&md->fifo_list[MAPLE_ASYNC_READ]);
+          	bool async_w = !list_empty(&md->fifo_list[MAPLE_ASYNC_WRITE]);
+          	bool have_sync = sync_r || sync_w;
+          	bool have_async = async_r || async_w;
+          	bool reads, writes;
+          	int base;
+
+          	if (!have_sync && !have_async)
+          		return -1;
+
+          	if (have_sync && (!have_async ||
+          			  md->async_cnt < (unsigned int)md->async_starved)) {
+          		base = 0;
+          		reads = sync_r;
+          		writes = sync_w;
+          		if (have_async)
+          			md->async_cnt++;
+          	} else {
+          		base = 2;
+          		reads = async_r;
+          		writes = async_w;
+          		md->async_cnt = 0;
+          	}
+
+          	if (reads) {
+          		if (writes && md->starved++ >= (unsigned int)md->writes_starved) {
+          			md->starved = 0;
+          			return base + 1;
+          		}
+          		return base;
+          	}
+
+          	md->starved = 0;
+          	return base + 1;
+          }
+
+          static struct request *__maple_dispatch_request(struct maple_data *md)
+          {
+          	struct request *rq;
+          	int idx;
+
+          	if (!list_empty(&md->dispatch)) {
+          		rq = list_first_entry(&md->dispatch, struct request, queuelist);
+          		list_del_init(&rq->queuelist);
+          		goto done;
+          	}
+
+          	/* lanjutkan batch sekuensial bila masih ada jatah */
+          	if (md->cur >= 0 && md->next_rq[md->cur] &&
+          	    md->batching < (unsigned int)md->fifo_batch) {
+          		rq = md->next_rq[md->cur];
+          		goto dispatch_request;
+          	}
+
+          	idx = maple_pick_class(md);
+          	if (idx < 0)
+          		return NULL;
+          	md->cur = idx;
+
+          	if (maple_check_fifo(md, idx) || !md->next_rq[idx])
+          		rq = list_first_entry(&md->fifo_list[idx],
+          				      struct request, queuelist);
+          	else
+          		rq = md->next_rq[idx];
+
+          	md->batching = 0;
+
+          dispatch_request:
+          	md->batching++;
+          	maple_move_request(md, rq);
+          done:
+          	rq->rq_flags |= RQF_STARTED;
+          	return rq;
+          }
+
+          static struct request *maple_dispatch_request(struct blk_mq_hw_ctx *hctx)
+          {
+          	struct maple_data *md = hctx->queue->elevator->elevator_data;
+          	struct request *rq;
+
+          	spin_lock(&md->lock);
+          	rq = __maple_dispatch_request(md);
+          	spin_unlock(&md->lock);
+
+          	return rq;
+          }
+
+          static bool maple_has_work(struct blk_mq_hw_ctx *hctx)
+          {
+          	struct maple_data *md = hctx->queue->elevator->elevator_data;
+          	int i;
+
+          	if (!list_empty_careful(&md->dispatch))
+          		return true;
+          	for (i = 0; i < MAPLE_NR_CLASSES; i++)
+          		if (!list_empty_careful(&md->fifo_list[i]))
+          			return true;
+          	return false;
+          }
+
+          static void maple_exit_queue(struct elevator_queue *e)
+          {
+          	struct maple_data *md = e->elevator_data;
+          	int i;
+
+          	for (i = 0; i < MAPLE_NR_CLASSES; i++)
+          		BUG_ON(!list_empty(&md->fifo_list[i]));
+
+          	kfree(md);
+          }
+
+          static int maple_init_queue(struct request_queue *q, struct elevator_type *e)
+          {
+          	struct maple_data *md;
+          	struct elevator_queue *eq;
+          	int i;
+
+          	eq = elevator_alloc(q, e);
+          	if (!eq)
+          		return -ENOMEM;
+
+          	md = kzalloc_node(sizeof(*md), GFP_KERNEL, q->node);
+          	if (!md) {
+          		kobject_put(&eq->kobj);
+          		return -ENOMEM;
+          	}
+          	eq->elevator_data = md;
+
+          	for (i = 0; i < MAPLE_NR_CLASSES; i++) {
+          		INIT_LIST_HEAD(&md->fifo_list[i]);
+          		md->sort_list[i] = RB_ROOT;
+          		md->next_rq[i] = NULL;
+          		md->fifo_expire[i] = msecs_to_jiffies(maple_default_expire_ms[i]);
+          	}
+          	INIT_LIST_HEAD(&md->dispatch);
+          	md->cur = -1;
+          	md->fifo_batch = maple_default_fifo_batch;
+          	md->writes_starved = maple_default_writes_starved;
+          	md->async_starved = maple_default_async_starved;
+          	md->front_merges = 1;
+          	spin_lock_init(&md->lock);
+
+          	/*MAPLE_SET_ELEVATOR*/
+          	return 0;
+          }
+
+          /* ---- sysfs ---- */
+          static ssize_t maple_var_show(int var, char *page)
+          {
+          	return sprintf(page, "%d\n", var);
+          }
+
+          static ssize_t maple_var_store(int *var, const char *page, size_t count)
+          {
+          	long val;
+          	int ret = kstrtol(page, 10, &val);
+
+          	if (ret)
+          		return ret;
+          	*var = val;
+          	return count;
+          }
+
+          #define SHOW_FUNCTION(__FUNC, __VAR, __CONV)				\
+          static ssize_t __FUNC(struct elevator_queue *e, char *page)		\
+          {									\
+          	struct maple_data *md = e->elevator_data;			\
+          	int __data = __VAR;						\
+          	if (__CONV)							\
+          		__data = jiffies_to_msecs(__data);			\
+          	return maple_var_show(__data, (page));				\
+          }
+          SHOW_FUNCTION(maple_sync_read_expire_show, md->fifo_expire[MAPLE_SYNC_READ], 1);
+          SHOW_FUNCTION(maple_sync_write_expire_show, md->fifo_expire[MAPLE_SYNC_WRITE], 1);
+          SHOW_FUNCTION(maple_async_read_expire_show, md->fifo_expire[MAPLE_ASYNC_READ], 1);
+          SHOW_FUNCTION(maple_async_write_expire_show, md->fifo_expire[MAPLE_ASYNC_WRITE], 1);
+          SHOW_FUNCTION(maple_fifo_batch_show, md->fifo_batch, 0);
+          SHOW_FUNCTION(maple_writes_starved_show, md->writes_starved, 0);
+          SHOW_FUNCTION(maple_async_starved_show, md->async_starved, 0);
+          SHOW_FUNCTION(maple_front_merges_show, md->front_merges, 0);
+          #undef SHOW_FUNCTION
+
+          #define STORE_FUNCTION(__FUNC, __PTR, MIN, MAX, __CONV)			\
+          static ssize_t __FUNC(struct elevator_queue *e, const char *page, size_t count) \
+          {									\
+          	struct maple_data *md = e->elevator_data;			\
+          	int __data;							\
+          	int __ret = maple_var_store(&__data, (page), count);		\
+          	if (__ret < 0)							\
+          		return __ret;						\
+          	if (__data < (MIN))						\
+          		__data = (MIN);						\
+          	else if (__data > (MAX))					\
+          		__data = (MAX);						\
+          	if (__CONV)							\
+          		*(__PTR) = msecs_to_jiffies(__data);			\
+          	else								\
+          		*(__PTR) = __data;					\
+          	return __ret;							\
+          }
+          STORE_FUNCTION(maple_sync_read_expire_store, &md->fifo_expire[MAPLE_SYNC_READ], 0, INT_MAX, 1);
+          STORE_FUNCTION(maple_sync_write_expire_store, &md->fifo_expire[MAPLE_SYNC_WRITE], 0, INT_MAX, 1);
+          STORE_FUNCTION(maple_async_read_expire_store, &md->fifo_expire[MAPLE_ASYNC_READ], 0, INT_MAX, 1);
+          STORE_FUNCTION(maple_async_write_expire_store, &md->fifo_expire[MAPLE_ASYNC_WRITE], 0, INT_MAX, 1);
+          STORE_FUNCTION(maple_fifo_batch_store, &md->fifo_batch, 1, INT_MAX, 0);
+          STORE_FUNCTION(maple_writes_starved_store, &md->writes_starved, 0, INT_MAX, 0);
+          STORE_FUNCTION(maple_async_starved_store, &md->async_starved, 0, INT_MAX, 0);
+          STORE_FUNCTION(maple_front_merges_store, &md->front_merges, 0, 1, 0);
+          #undef STORE_FUNCTION
+
+          #define MAPLE_ATTR(name) \
+          	__ATTR(name, 0644, maple_##name##_show, maple_##name##_store)
+
+          static struct elv_fs_entry maple_attrs[] = {
+          	MAPLE_ATTR(sync_read_expire),
+          	MAPLE_ATTR(sync_write_expire),
+          	MAPLE_ATTR(async_read_expire),
+          	MAPLE_ATTR(async_write_expire),
+          	MAPLE_ATTR(fifo_batch),
+          	MAPLE_ATTR(writes_starved),
+          	MAPLE_ATTR(async_starved),
+          	MAPLE_ATTR(front_merges),
+          	__ATTR_NULL
+          };
+
+          static struct elevator_type iosched_maple = {
+          	.ops.mq = {
+          		.insert_requests	= maple_insert_requests,
+          		.dispatch_request	= maple_dispatch_request,
+          		.next_request		= elv_rb_latter_request,
+          		.former_request		= elv_rb_former_request,
+          		.bio_merge		= maple_bio_merge,
+          		.request_merge		= maple_request_merge,
+          		.requests_merged	= maple_merged_requests,
+          		.request_merged		= maple_request_merged,
+          		.has_work		= maple_has_work,
+          		.init_sched		= maple_init_queue,
+          		.exit_sched		= maple_exit_queue,
+          	},
+          	.uses_mq	= true,
+          	.elevator_attrs = maple_attrs,
+          	.elevator_name = "maple",
+          	.elevator_owner = THIS_MODULE,
+          };
+
+          static int __init maple_init(void)
+          {
+          	return elv_register(&iosched_maple);
+          }
+
+          static void __exit maple_exit(void)
+          {
+          	elv_unregister(&iosched_maple);
+          }
+
+          module_init(maple_init);
+          module_exit(maple_exit);
+
+          MODULE_AUTHOR("Maple I/O scheduler, blk-mq port");
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("Maple I/O scheduler (blk-mq)");
+          MAPLE_C_EOF
+          python3 - <<'PYMAPLE'
+          import re, sys
+          dd = open('block/mq-deadline.c', encoding='utf-8', errors='surrogateescape').read()
+          p = 'block/maple-iosched.c'
+          s = open(p, encoding='utf-8').read()
+
+          def die(msg, pat=None):
+              print("::error::" + msg)
+              if pat:
+                  for i, l in enumerate(dd.split("\n"), 1):
+                      if re.search(pat, l):
+                          print("mq-deadline.c:%d: %s" % (i, l))
+              sys.exit(1)
+
+          # 1) Kecocokan tanda tangan API dengan tree (kalau beda, berhenti dengan diagnosis jelas, bukan error kompilasi samar)
+          need = [
+              (r'blk_mq_sched_try_merge\(q, bio, &free\)', 'blk_mq_sched_try_merge(q, bio, &free)'),
+              (r'enum elv_merge type', 'request_merged(..., enum elv_merge type)'),
+              (r'blk_mq_sched_try_insert_merge\(q, rq\)', 'blk_mq_sched_try_insert_merge(q, rq)'),
+              (r'elevator_alloc\(q, e\)', 'elevator_alloc(q, e)'),
+              (r'\.ops\.mq\s*=', '.ops.mq'),
+              (r'\.uses_mq\s*=\s*true', '.uses_mq = true'),
+              (r'elv_register\(', 'elv_register()'),
+          ]
+          for pat, label in need:
+              if not re.search(pat, dd):
+                  die("API block layer tree berbeda dari dugaan: '%s' tidak ada di mq-deadline.c; Maple harus disesuaikan. Kirim log ini." % label, r'blk_mq_sched|elv_|elevator_|ops\.mq|uses_mq')
+
+          # 2) blk_mq_sched_request_inserted(rq): dipakai di 4.19, hilang di versi lebih baru
+          if re.search(r'blk_mq_sched_request_inserted\(rq\);', dd):
+              s = s.replace('/*MAPLE_REQUEST_INSERTED*/', 'blk_mq_sched_request_inserted(rq);')
+          else:
+              s = s.replace('/*MAPLE_REQUEST_INSERTED*/', '/* blk_mq_sched_request_inserted() tidak dipakai tree ini */')
+
+          # 3) pemasangan q->elevator: pakai queue_lock hanya bila mq-deadline tree juga memakainya
+          if re.search(r'spin_lock_irq\(q->queue_lock\);\s*\n\s*q->elevator = eq;', dd):
+              setel = ("spin_lock_irq(q->queue_lock);\n\tq->elevator = eq;\n\tspin_unlock_irq(q->queue_lock);")
+          elif re.search(r'q->elevator = eq;', dd):
+              setel = "q->elevator = eq;"
+          else:
+              die("pola 'q->elevator = eq;' tidak ada di dd_init_queue tree", r'elevator = eq|init_queue')
+          s = s.replace('/*MAPLE_SET_ELEVATOR*/', setel)
+
+          # 4) include header pembantu: samakan dengan yang dipakai mq-deadline tree
+          for hdr in ('blk.h', 'blk-mq.h', 'blk-mq-tag.h', 'blk-mq-sched.h'):
+              if ('#include "%s"' % hdr) not in dd:
+                  s = s.replace('#include "%s"\n' % hdr, '')
+                  print("header lokal %s tidak dipakai mq-deadline tree: dibuang dari maple" % hdr)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("block/maple-iosched.c disesuaikan dengan API tree")
+
+          # 5) Kconfig: simbol IOSCHED_MAPLE + (opsional) DEFAULT_MAPLE di pilihan default scheduler
+          kp = 'block/Kconfig.iosched'
+          k = open(kp, encoding='utf-8').read()
+          if 'config IOSCHED_MAPLE' not in k:
+              blk = ('config IOSCHED_MAPLE\n'
+                     '\tbool "Maple I/O scheduler (blk-mq)"\n'
+                     '\tdefault n\n'
+                     '\thelp\n'
+                     '\t  Maple: scheduler blk-mq dengan prioritas sync/async, batch berurutan\n'
+                     '\t  dan batas waktu FIFO per kelas request.\n\n')
+              m = re.search(r'^config (?:IOSCHED_BFQ|MQ_IOSCHED_KYBER)\b', k, re.M)
+              if not m:
+                  print(k)
+                  die("anchor 'config IOSCHED_BFQ'/'config MQ_IOSCHED_KYBER' tidak ada di Kconfig.iosched")
+              k = k[:m.start()] + blk + k[m.start():]
+              default_ok = False
+              m1 = re.search(r'^([ \t]*)config DEFAULT_NOOP\b', k, re.M)
+              m2 = re.search(r'^([ \t]*)default "noop" if DEFAULT_NOOP', k, re.M)
+              if m1 and m2:
+                  a = m1.group(1)
+                  k = k[:m1.start()] + a + 'config DEFAULT_MAPLE\n' + a + '\tbool "Maple" if IOSCHED_MAPLE\n\n' + k[m1.start():]
+                  m2 = re.search(r'^([ \t]*)default "noop" if DEFAULT_NOOP', k, re.M)
+                  b = m2.group(1)
+                  k = k[:m2.start()] + b + 'default "maple" if DEFAULT_MAPLE\n' + k[m2.start():]
+                  default_ok = True
+              else:
+                  print("::warning::pilihan DEFAULT_* tidak ditemukan di Kconfig.iosched; maple tidak bisa jadi default lewat Kconfig (tetap bisa dipilih lewat sysfs)")
+              open(kp, 'w', encoding='utf-8').write(k)
+              open('/tmp/maple_default_ok', 'w').write('true' if default_ok else 'false')
+          PYMAPLE
+          [ -f /tmp/maple_default_ok ] || echo false > /tmp/maple_default_ok
+          echo "MAPLE_DEFAULT_OK=$(cat /tmp/maple_default_ok)" >> "$GITHUB_ENV"
+          grep -q 'maple-iosched' block/Makefile \
+            || printf '\nobj-$(CONFIG_IOSCHED_MAPLE)\t+= maple-iosched.o\n' >> block/Makefile
+          grep -n 'maple' block/Makefile block/Kconfig.iosched
+          echo "::notice::Maple I/O scheduler (blk-mq) dipasang di block/ (default via Kconfig: $(cat /tmp/maple_default_ok))"
+
       - name: Amankan flag warning clang baru (-Wno-default-const-init-unsafe)
         working-directory: kernel
         run: |
@@ -2242,6 +2868,64 @@ jobs:
             echo "::notice::disable_kernel_panic aktif: panic_on_oops=0, panic=0, softlockup/hung-task/hardlockup panic=0 (nilai awal sysctl)"
           fi
 
+          # --- TCP BBR (built-in) + fq, dijadikan default ---
+          # Kernel ini tanpa modul: BBR harus =y. Tanpa TCP_CONG_ADVANCED, pilihan algoritma tidak muncul di Kconfig.
+          # DEFAULT_TCP_CONG TIDAK diset manual: itu turunan dari pilihan DEFAULT_* (choice) dan dihitung olddefconfig.
+          echo "== Opsi TCP di defconfig tree (SEBELUM diubah workflow) =="
+          grep -E '^(# )?CONFIG_(TCP_CONG_[A-Z0-9_]+|DEFAULT_[A-Z0-9_]+|DEFAULT_TCP_CONG|NET_SCH_FQ[A-Z_]*|NET_SCHED|DEFAULT_NET_SCH)[= ]' out/.config || echo "(tidak ada)"
+          if [ "$BBR_ENABLE" = "true" ]; then
+            has_sym TCP_CONG_BBR || { echo "::error::Simbol TCP_CONG_BBR tidak ada di Kconfig tree (net/ipv4/Kconfig). Tree ini tidak membawa tcp_bbr.c."; exit 1; }
+            test -f net/ipv4/tcp_bbr.c || { echo "::error::net/ipv4/tcp_bbr.c tidak ada di tree"; exit 1; }
+            has_sym NET_SCH_FQ || { echo "::error::Simbol NET_SCH_FQ tidak ada di Kconfig tree (net/sched/Kconfig)"; exit 1; }
+            scripts/config --file out/.config \
+              -e NET -e INET -e NET_SCHED -e TCP_CONG_ADVANCED \
+              -e TCP_CONG_BBR -e NET_SCH_FQ \
+              -d DEFAULT_RENO -d DEFAULT_WESTWOOD -d DEFAULT_CUBIC -d DEFAULT_BIC -d DEFAULT_HTCP \
+              -d DEFAULT_HYBLA -d DEFAULT_VEGAS -d DEFAULT_VENO -d DEFAULT_SCALABLE -d DEFAULT_LP \
+              -d DEFAULT_YEAH -d DEFAULT_ILLINOIS -d DEFAULT_DCTCP -d DEFAULT_CDG \
+              -e DEFAULT_BBR
+            echo "::notice::TCP BBR + fq dikonfigurasi (built-in, default=bbr)"
+          else
+            echo "enable_bbr=false: konfigurasi TCP dibiarkan seperti defconfig tree"
+          fi
+
+          # --- BORE scheduler ---
+          # Terbukti ikut dikompilasi di build sebelumnya (kernel/sched/bore.o). Di sini hanya dipastikan opsi Kconfig-nya
+          # menyala (bila source menyediakan simbolnya) dan diverifikasi sesudah olddefconfig.
+          echo "== Jejak BORE di tree =="
+          ls kernel/sched/bore.c kernel/sched/bore.h include/linux/sched/bore.h 2>/dev/null || true
+          git grep -nE '^config[[:space:]]+SCHED_BORE' -- 'Kconfig*' '*/Kconfig*' || echo "(tidak ada simbol Kconfig SCHED_BORE)"
+          grep -E '^(# )?CONFIG_SCHED_BORE([= ]|$)' out/.config || echo "(CONFIG_SCHED_BORE tidak ada di defconfig)"
+          BORE_KCONFIG=0
+          if [ "$BORE_ENABLE" = "true" ]; then
+            if has_sym SCHED_BORE; then
+              BORE_KCONFIG=1
+              scripts/config --file out/.config -e SCHED_BORE
+              echo "::notice::CONFIG_SCHED_BORE dinyalakan"
+            elif [ -f kernel/sched/bore.c ] && git grep -q 'bore\.o' -- kernel/sched/Makefile; then
+              echo "::notice::BORE ada di source (kernel/sched/bore.c) dan dibangun tanpa simbol Kconfig terpisah; tidak ada opsi yang perlu dinyalakan"
+            else
+              echo "::error::BORE tidak ditemukan di source tree ini (tidak ada Kconfig SCHED_BORE maupun kernel/sched/bore.c). Matikan input enable_bore atau pakai branch yang membawa BORE."
+              exit 1
+            fi
+          fi
+
+          # --- Maple I/O scheduler (built-in) ---
+          if [ "$MAPLE_ENABLE" = "true" ]; then
+            # simbol DEFAULT_* berada di dalam blok choice (diberi indentasi), jadi dicari dengan spasi di awal baris
+            hs_io() { git grep -qE "^[[:space:]]*config[[:space:]]+$1[[:space:]]*\$" -- block/Kconfig.iosched; }
+            hs_io IOSCHED_MAPLE || { echo "::error::Simbol IOSCHED_MAPLE tidak ada di Kconfig (langkah porting Maple tidak berjalan?)"; exit 1; }
+            scripts/config --file out/.config -e IOSCHED_MAPLE
+            if [ "$MAPLE_DEFAULT" = "true" ] && [ "${MAPLE_DEFAULT_OK:-false}" = "true" ] && hs_io DEFAULT_MAPLE; then
+              for d in DEFAULT_NOOP DEFAULT_DEADLINE DEFAULT_CFQ DEFAULT_MQ_DEADLINE DEFAULT_BFQ DEFAULT_KYBER DEFAULT_SIO DEFAULT_ZEN; do
+                if hs_io "$d"; then scripts/config --file out/.config -d "$d"; fi
+              done
+              scripts/config --file out/.config -e DEFAULT_MAPLE
+            fi
+            echo "== Opsi I/O scheduler di defconfig tree (sesudah perubahan Maple, sebelum olddefconfig) =="
+            grep -E '^(# )?CONFIG_(IOSCHED_[A-Z_]+|MQ_IOSCHED_[A-Z_]+|DEFAULT_[A-Z_]+|DEFAULT_IOSCHED)[= ]' out/.config || true
+          fi
+
           make "${MAKE_ARGS[@]}" olddefconfig 2>&1 | tee -a ../build.log
 
           echo "== Opsi panic di .config FINAL =="
@@ -2301,6 +2985,49 @@ jobs:
               || { echo "::error::CONFIG_NOMOUNT tidak aktif di out/.config"; grep -E '^(# )?CONFIG_(NOMOUNT|KEYS)' out/.config || true; cat fs/nomount/Kconfig || true; exit 1; }
             echo "OK      CONFIG_NOMOUNT=y"
           fi
+          # --- Verifikasi BBR + BORE di .config FINAL ---
+          echo "== TCP / BORE di .config FINAL =="
+          grep -E '^(# )?CONFIG_(TCP_CONG_ADVANCED|TCP_CONG_BBR|TCP_CONG_WESTWOOD|TCP_CONG_CUBIC|NET_SCH_FQ|NET_SCH_FQ_CODEL|DEFAULT_BBR|DEFAULT_WESTWOOD|DEFAULT_RENO|DEFAULT_CUBIC|DEFAULT_TCP_CONG|SCHED_BORE)[= ]' out/.config || true
+          if [ "$BBR_ENABLE" = "true" ]; then
+            for o in CONFIG_TCP_CONG_ADVANCED CONFIG_TCP_CONG_BBR CONFIG_NET_SCH_FQ CONFIG_DEFAULT_BBR; do
+              if grep -q "^${o}=y" out/.config; then echo "OK      ${o}=y"
+              else echo "::error::${o} tidak aktif setelah olddefconfig (dependensi Kconfig tidak terpenuhi)"; MISSING=1; fi
+            done
+            if grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"' out/.config; then
+              echo "OK      CONFIG_DEFAULT_TCP_CONG=\"bbr\""
+            else
+              echo "::error::CONFIG_DEFAULT_TCP_CONG bukan \"bbr\" (nilai: $(grep '^CONFIG_DEFAULT_TCP_CONG' out/.config))"; MISSING=1
+            fi
+          fi
+          if [ "$BORE_ENABLE" = "true" ] && [ "${BORE_KCONFIG:-0}" = "1" ]; then
+            if grep -q '^CONFIG_SCHED_BORE=y' out/.config; then echo "OK      CONFIG_SCHED_BORE=y"
+            else echo "::error::CONFIG_SCHED_BORE tidak aktif setelah olddefconfig"; MISSING=1; fi
+          fi
+          if [ "$MAPLE_ENABLE" = "true" ]; then
+            echo "== I/O scheduler di .config FINAL =="
+            grep -E '^(# )?CONFIG_(IOSCHED_[A-Z_]+|MQ_IOSCHED_[A-Z_]+|DEFAULT_[A-Z_]+|DEFAULT_IOSCHED)[= ]' out/.config || true
+            if grep -q '^CONFIG_IOSCHED_MAPLE=y' out/.config; then echo "OK      CONFIG_IOSCHED_MAPLE=y"
+            else echo "::error::CONFIG_IOSCHED_MAPLE tidak aktif setelah olddefconfig"; MISSING=1; fi
+            if [ "$MAPLE_DEFAULT" = "true" ]; then
+              if grep -q '^CONFIG_DEFAULT_IOSCHED="maple"' out/.config; then echo "OK      CONFIG_DEFAULT_IOSCHED=\"maple\""
+              else echo "::warning::CONFIG_DEFAULT_IOSCHED bukan maple ($(grep '^CONFIG_DEFAULT_IOSCHED' out/.config)); maple tetap ada, pilih lewat sysfs"; fi
+            fi
+          fi
+          if [ "$MISSING" -ne 0 ]; then
+            echo "::error::Verifikasi BBR/BORE/Maple gagal (lihat baris error di atas)."
+            exit 1
+          fi
+          # --- Uji cepat kompilasi Maple (hemat build penuh 30+ menit bila API tree tidak cocok) ---
+          if [ "$MAPLE_ENABLE" = "true" ]; then
+            echo "== Uji kompilasi block/maple-iosched.o =="
+            make "${MAKE_ARGS[@]}" prepare 2>&1 | tee -a ../build.log | tail -5
+            if ! make "${MAKE_ARGS[@]}" block/maple-iosched.o 2>&1 | tee -a ../build.log; then
+              echo "::error::block/maple-iosched.c gagal dikompilasi terhadap tree ini (lihat error di atas). Kirim log ini untuk menyesuaikan Maple."
+              exit 1
+            fi
+            echo "::notice::block/maple-iosched.o lolos kompilasi"
+          fi
+
           echo "== Opsi MEMCG / PSI / shrinker / LTO di build ini =="
           grep -E '^(# )?CONFIG_(MEMCG[A-Z_]*|PSI|ANDROID_SIMPLE_LMK|ANDROID_LOW_MEMORY_KILLER|MODULES|KPROBES|FTRACE|TRACEPOINTS)[= ]' out/.config || true
 
@@ -2336,6 +3063,8 @@ jobs:
             echo "- BakaSU: \`${KSU_LABEL:-$KSU_REF}\` (commit \`${KSU_COMMIT:0:8}\`), SELinux: \`${KSU_SEL_NOTE}\`, hook: \`${KSU_HOOK_MODE}\`, versi driver: \`${KSU_DRV_VERSION}\` (manager versionCode \`${KSU_MGR_CODE}\`)"
             echo "- NoMount: \`${NOMOUNT_ENABLE}\` (\`${NOMOUNT_TAG}\`)"
             echo "- SUSFS: \`${SUSFS_ENABLE}\` (\`${SUSFS_VER:-tidak}\`, sisi-KernelSU: \`${SUSFS_GLUE:-tidak}\`), fgetpriority: \`${FGP_ENABLE}\` (\`${FGP_COMMIT:0:8}\`)"
+            echo "- TCP default: \`$(sed -n 's/^CONFIG_DEFAULT_TCP_CONG=\"\(.*\)\"/\1/p' out/.config)\`, BBR: \`$(grep -q '^CONFIG_TCP_CONG_BBR=y' out/.config && echo aktif || echo mati)\`, fq: \`$(grep -q '^CONFIG_NET_SCH_FQ=y' out/.config && echo aktif || echo mati)\`, BORE: \`$([ -f kernel/sched/bore.c ] && echo ada || echo tidak-ada)\`"
+            echo "- Maple I/O: \`${MAPLE_ENABLE}\` (default: \`$(sed -n 's/^CONFIG_DEFAULT_IOSCHED=\"\(.*\)\"/\1/p' out/.config)\`)"
             echo "- LTO akhir: \`${LTO_FINAL}\`, MEMCG: \`$(grep -q '^CONFIG_MEMCG=y' out/.config && echo aktif || echo mati)\`, PSI: \`$(grep -q '^CONFIG_PSI=y' out/.config && echo aktif || echo mati)\`, Simple LMK: \`$(grep -q '^CONFIG_ANDROID_SIMPLE_LMK=y' out/.config && echo aktif || echo mati)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -2356,6 +3085,36 @@ jobs:
             *) echo "::error::kernel.release '${KREL}' tidak berakhiran '${KERNEL_LOCALVERSION}'"; exit 1 ;;
           esac
           ls -lh out/arch/arm64/boot/ || true
+
+      - name: Verifikasi BBR + BORE ikut ter-link di kernel
+        working-directory: kernel
+        run: |
+          set -eo pipefail
+          if [ "$BBR_ENABLE" = "true" ]; then
+            for f in net/ipv4/tcp_bbr.o net/sched/sch_fq.o; do
+              test -f "out/$f" || { echo "::error::out/$f tidak ada: BBR/fq tidak ikut dikompilasi"; exit 1; }
+              echo "OK      out/$f"
+            done
+            grep -qE ' [a-zA-Z] (tcp_bbr_cong_ops|bbr_init)$' out/System.map \
+              && echo "OK      simbol tcp_bbr_cong_ops/bbr_init ada di System.map" \
+              || { echo "::error::simbol BBR tidak ada di System.map"; exit 1; }
+          fi
+          if [ "$BORE_ENABLE" = "true" ]; then
+            test -f out/kernel/sched/bore.o || { echo "::error::out/kernel/sched/bore.o tidak ada: BORE tidak ikut dikompilasi"; exit 1; }
+            echo "OK      out/kernel/sched/bore.o"
+          fi
+          echo "::notice::BBR=${BBR_ENABLE}, BORE=${BORE_ENABLE} terverifikasi di hasil build"
+
+      - name: Verifikasi Maple ikut ter-link di kernel
+        if: ${{ env.MAPLE_ENABLE == 'true' }}
+        working-directory: kernel
+        run: |
+          set -eo pipefail
+          test -f out/block/maple-iosched.o || { echo "::error::out/block/maple-iosched.o tidak ada: Maple tidak ikut dikompilasi"; exit 1; }
+          grep -qE ' [a-zA-Z] (maple_init_queue|iosched_maple)$' out/System.map \
+            && echo "OK      simbol Maple ada di System.map" \
+            || { echo "::error::simbol Maple tidak ada di System.map"; exit 1; }
+          echo "::notice::Maple I/O scheduler terverifikasi di hasil build. Di ponsel: cat /sys/block/mmcblk0/queue/scheduler"
 
       - name: Diagnosis BakaSU (informasi, tidak menggagalkan build)
         working-directory: kernel
@@ -2493,7 +3252,7 @@ jobs:
           STV="$(echo "$KREL" | grep -oE -- '-st[0-9]+' | head -1 | tr -d '-' || true)"
           [ -n "$STV" ] || STV="st${ST_VERSION}"
           echo "Versi di nama zip: ${CIPV:-tanpa-cip} ${STV} (uname -r: ${KREL})"
-          ZIP="${{ inputs.kernel_name }}-${VER}${CIPV:+-$CIPV}-${STV}-lavender-BakaSU-${KSU_LABEL}$([ "$NOMOUNT_ENABLE" = true ] && echo -NoMount)$([ "$SUSFS_ENABLE" = true ] && echo "-SUSFS-${SUSFS_VER:-}")$([ "$FGP_ENABLE" = true ] && echo -fgp)-LTO-${LTO_FINAL:-none}-$(date +%Y%m%d-%H%M).zip"
+          ZIP="${{ inputs.kernel_name }}-${VER}${CIPV:+-$CIPV}-${STV}-lavender-BakaSU-${KSU_LABEL}$([ "$NOMOUNT_ENABLE" = true ] && echo -NoMount)$([ "$SUSFS_ENABLE" = true ] && echo "-SUSFS-${SUSFS_VER:-}")$([ "$FGP_ENABLE" = true ] && echo -fgp)$([ "$MAPLE_ENABLE" = true ] && echo -Maple)-LTO-${LTO_FINAL:-none}-$(date +%Y%m%d-%H%M).zip"
           (cd ak3 && zip -r9 "../$ZIP" . -x '*.git*')
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
           sha256sum "$ZIP"
@@ -2542,4 +3301,4 @@ jobs:
           gh release create "$TAG" "${{ steps.pack.outputs.zip }}" \
             --repo "${{ github.repository }}" \
             --title "${{ inputs.kernel_name }} $TAG" \
-            --notes "Versi source: st${ST_VERSION}. Maya Kernel cherry-pick: ${MAYA_MERGE}. LTO: ${LTO_FINAL:-none}. Kernel lavender dari ${{ inputs.kernel_repo }} (${{ inputs.kernel_branch }}) + upstream CIP merge: ${CIP_MERGED:-tidak} ${CIP_COMMIT:+@ ${CIP_COMMIT:0:8}} + BakaSU ${KSU_LABEL:-$KSU_REF} @ ${KSU_COMMIT:0:8} (SELinux: ${KSU_SEL_NOTE}, hook: ${KSU_HOOK_MODE}) + NoMount: ${NOMOUNT_ENABLE} (${NOMOUNT_TAG}, built-in) + SUSFS: ${SUSFS_ENABLE} (${SUSFS_VER:-tidak}, sisi-KernelSU: ${SUSFS_GLUE:-tidak}) + fgetpriority: ${FGP_ENABLE} (${FGP_COMMIT:0:8}, built-in). Versi driver ${KSU_DRV_VERSION} = manager versionCode ${KSU_MGR_CODE}. Manager: BakaSU v4.2.0-rc3 (com.resukisu.resukisu, versionCode ${KSU_MGR_CODE}) dari https://github.com/Baka-SU/BakaSU; sertifikat manager diperiksa terhadap driver."
+            --notes "Versi source: st${ST_VERSION}. Maya Kernel cherry-pick: ${MAYA_MERGE}. LTO: ${LTO_FINAL:-none}. Kernel lavender dari ${{ inputs.kernel_repo }} (${{ inputs.kernel_branch }}) + upstream CIP merge: ${CIP_MERGED:-tidak} ${CIP_COMMIT:+@ ${CIP_COMMIT:0:8}} + BakaSU ${KSU_LABEL:-$KSU_REF} @ ${KSU_COMMIT:0:8} (SELinux: ${KSU_SEL_NOTE}, hook: ${KSU_HOOK_MODE}) + NoMount: ${NOMOUNT_ENABLE} (${NOMOUNT_TAG}, built-in) + SUSFS: ${SUSFS_ENABLE} (${SUSFS_VER:-tidak}, sisi-KernelSU: ${SUSFS_GLUE:-tidak}) + fgetpriority: ${FGP_ENABLE} (${FGP_COMMIT:0:8}, built-in) + Maple I/O: ${MAPLE_ENABLE}. Versi driver ${KSU_DRV_VERSION} = manager versionCode ${KSU_MGR_CODE}. Manager: BakaSU v4.2.0-rc3 (com.resukisu.resukisu, versionCode ${KSU_MGR_CODE}) dari https://github.com/Baka-SU/BakaSU; sertifikat manager diperiksa terhadap driver."
