@@ -203,6 +203,8 @@ env:
   MAYA_MERGE: ${{ inputs.merge_maya == false && 'false' || 'true' }}
   MAYA_REPO: https://github.com/anythinganywantanywere/android_kernel_xiaomi_sdm660_419
   MAYA_COMMITS: "93669a2a3dedcc238eae8085b90bddcd470e43c2 7058745cc9e1fa8b4f7d5afce748bda2c10c006e 76f94db92c4d0bd067934fa5c252049b14d9f324"
+  # Opsi CONFIG dari commit Maya yang HARUS ikut ke defconfig target (commit Maya hanya mengubah whyred-perf_defconfig)
+  MAYA_SYNC_SYMS: "CRYPTO_LZ4KD CRYPTO_LZ4KDR"
 
   # --- NoMount (built-in, di-pin ke tag rilis v2.3.1) ---
   NOMOUNT_TAG: v2.3.1
@@ -499,6 +501,26 @@ jobs:
               exit 1
             fi
           done
+          # PERBAIKAN: commit Maya (mis. zram lz4kd 7058745c) hanya mengubah defconfig whyred. Terapkan opsi
+          # yang diperlukan ke defconfig target (lavender) supaya benar-benar aktif di build ini.
+          TARGET_DC="arch/arm64/configs/${{ inputs.defconfig }}"
+          [ -f "$TARGET_DC" ] || { echo "::error::defconfig target $TARGET_DC tidak ada"; exit 1; }
+          SYNCED=0
+          for SYM in $MAYA_SYNC_SYMS; do
+            # Simbol harus ada di Kconfig (dibawa commit Maya); kalau tidak, olddefconfig akan membuangnya diam-diam
+            git grep -qE "^config ${SYM}\$" -- '*Kconfig*' \
+              || { echo "::error::CONFIG_${SYM} tidak ada di Kconfig tree (commit Maya yang membawanya tidak ikut)"; exit 1; }
+            if ! grep -qx "CONFIG_${SYM}=y" "$TARGET_DC"; then
+              sed -i -E "/^(# )?CONFIG_${SYM}([= ]|$)/d" "$TARGET_DC"
+              echo "CONFIG_${SYM}=y" >> "$TARGET_DC"
+              echo "  ditambahkan ke $TARGET_DC: CONFIG_${SYM}=y"; SYNCED=1
+            fi
+          done
+          if [ "$SYNCED" = 1 ]; then
+            git add -- "$TARGET_DC"
+            git commit -q -m "defconfig: enable Maya zram lz4kd/lz4kdr for ${{ inputs.defconfig }}"
+          fi
+
           # Penanda konflik baru tidak boleh tersisa
           MARK="$(git diff "$PRE_MAYA" HEAD 2>/dev/null | grep -E '^\+(<<<<<<<|>>>>>>>) ' | head -5 || true)"
           [ -z "$MARK" ] || { echo "$MARK"; echo "::error::Penanda konflik tertinggal"; exit 1; }
@@ -2268,6 +2290,12 @@ jobs:
           for sym in $SELHIDE_SYMS; do
             grep -q "^CONFIG_${sym}=y" out/.config && echo "OK      CONFIG_${sym}=y" || echo "::warning::CONFIG_${sym} tidak aktif setelah olddefconfig (dependensi tidak terpenuhi)"
           done
+          if [ "$MAYA_MERGE" = "true" ]; then
+            for sym in $MAYA_SYNC_SYMS; do
+              grep -q "^CONFIG_${sym}=y" out/.config && echo "OK      CONFIG_${sym}=y (Maya)" \
+                || { echo "::error::CONFIG_${sym} (Maya) tidak aktif di out/.config setelah olddefconfig"; exit 1; }
+            done
+          fi
           if [ "$NOMOUNT_ENABLE" = "true" ]; then
             grep -q '^CONFIG_NOMOUNT=y' out/.config \
               || { echo "::error::CONFIG_NOMOUNT tidak aktif di out/.config"; grep -E '^(# )?CONFIG_(NOMOUNT|KEYS)' out/.config || true; cat fs/nomount/Kconfig || true; exit 1; }
