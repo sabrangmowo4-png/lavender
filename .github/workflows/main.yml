@@ -238,7 +238,7 @@ env:
   MAYA_REF_BRANCH: back
   MAYA_SSG_REF: 88096a2594660c2b0e265215d8a46403073b1421
   # Kosong = commit dicari otomatis. Isi hash (dipisah spasi) untuk menentukan sendiri.
-  REFLEX_SSG_COMMITS: ""
+  REFLEX_SSG_COMMITS: "745819666e08ce39573393543e771ac81bc31bce 6f095febed1f3f3038c317fb3256137798a78ab2"
 
   # --- NoMount (built-in, di-pin ke tag rilis v2.3.1) ---
   NOMOUNT_TAG: v2.3.1
@@ -598,7 +598,7 @@ jobs:
           retry git fetch -q --no-tags maya "$MAYA_SSG_REF"
 
           if [ -n "$REFLEX_SSG_COMMITS" ]; then
-            LIST="$(git rev-list --no-walk=sorted --reverse $REFLEX_SSG_COMMITS)"
+            LIST="$(git rev-parse $REFLEX_SSG_COMMITS)"
           else
             # Commit milik Maya (tidak ada di source asli) yang menambah/mengubah simbol Reflex, SSG, atau prasyaratnya.
             LIST="$(git log --no-merges --reverse --topo-order --format=%H \
@@ -620,9 +620,15 @@ jobs:
               git cherry-pick --skip >/dev/null 2>&1 || git cherry-pick --abort || true
               echo "::warning::${C:0:8} kosong (sudah ada di tree)"; continue
             fi
-            if [ -n "$CONF" ] && ! echo "$CONF" | grep -qv '^arch/arm64/configs/'; then
-              # defconfig (mis. whyred) tidak dipakai: opsi lavender dinyalakan di langkah Build
-              for F in $CONF; do git checkout --ours -- "$F"; git add -- "$F"; done
+            if [ -n "$CONF" ] && ! echo "$CONF" | grep -qvE '^arch/arm64/configs/|\.md$|^build\.sh$'; then
+              # defconfig whyred, changelog, dan build.sh tidak dipakai build ini: ikut versi tree
+              for F in $CONF; do
+                if git cat-file -e "HEAD:$F" 2>/dev/null; then
+                  git checkout --ours -- "$F"; git add -- "$F"
+                else
+                  git rm -q -f -- "$F"
+                fi
+              done
               GIT_EDITOR=true git cherry-pick --continue >/dev/null 2>&1 || git cherry-pick --skip >/dev/null
               continue
             fi
