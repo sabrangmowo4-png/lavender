@@ -10,7 +10,9 @@ name: Lavender Kernel 4.19 - MultiSU + NoMount + CIP + BBR + BORE + Maple
 #
 # CAF    : default merge tag LA.UM.12.2.1.r1-04000-sdm660.0 (input caf_tag); langkah 'Verifikasi merge CAF' memastikan commit tag itu ada di riwayat.
 #          Area vendor (CIP_KEEP_TREE) tetap versi tree, jadi yang masuk hanya bagian generik.
-# Maya   : input merge_maya_mem = memory tuning (RystX), LZO-RLE zram, backport CodeLinaro c9 (hash dikunci lewat maya_mem_commits).
+# Maya   : input maya_mem_commits = memory tuning (RystX), LZO-RLE zram, backport CodeLinaro c9 (kosong=otomatis, hash=dikunci, off=mati).
+# NOTE   : workflow_dispatch dibatasi 25 input oleh GitHub; file ini 20 input. cip_commit, st_version, maya_extra_commits,
+#          susfs_kernel_patch, fgetpriority_ref dipindah jadi nilai tetap di blok env (ubah langsung di sana bila perlu).
 # ZRAM   : langkah 'Verifikasi ZRAM + kompresor' memeriksa lz4, lz4kd, lz4kdr (dan LZO-RLE bila ada) di .config, objek, dan zcomp.c.
 # Root   : driver multi-manager AmbadeuZ/KernelSU (fork manipvlator/KernelSU), UAPI 7, hook tabel syscall + SUSFS.
 # Manager (pasang SATU saja pada satu waktu; APK dikenali dari sertifikatnya):
@@ -42,10 +44,6 @@ on:
         description: "Merge upstream CIP (linux-4.19.y-cip: 4.19.325 + backport keamanan CIP) ke tree sebelum patch lain. Konflik diselesaikan dengan versi tree. Butuh riwayat git upstream di tree; bila tidak ada, build berhenti dengan pesan jelas (matikan input ini untuk melewati)."
         type: boolean
         default: true
-      cip_commit:
-        description: "Kunci commit CIP (hash). Kosong = ujung terbaru linux-4.19.y-cip setiap kali build dijalankan (default, selalu commit terbaru). Isi hash untuk build yang bisa diulang persis sama."
-        default: ""
-        type: string
       merge_caf:
         description: "Merge tag CAF/CodeLinaro (msm-4.19) ke tree sesudah merge CIP. Konflik diselesaikan dengan versi tree. Build BERHENTI bila tag tidak bisa diambil; matikan input ini bila perlu."
         type: boolean
@@ -54,26 +52,12 @@ on:
         description: "Tag CAF yang di-merge. Default LA.UM.12.2.1.r1-04000-sdm660.0 (nama dicoba apa adanya, lalu dengan akhiran .0 dan tanpa akhiran). Sesudah merge, langkah 'Verifikasi merge CAF' memastikan commit tag itu benar-benar ada di riwayat tree."
         default: "LA.UM.12.2.1.r1-04000-sdm660.0"
         type: string
-      st_version:
-        description: "Nomor versi source kernel (file localversion-st). KOSONG (default) = ikut nilai dari source asli (user-why-red) apa adanya, jadi selalu mengikuti commit terbaru mereka. Isi angka (mis. 21 = -st21) hanya untuk menimpa."
-        default: ""
-        required: false
-        type: string
       merge_maya:
         description: "Cherry-pick 3 commit Maya Kernel (anythinganywantanywere/android_kernel_xiaomi_sdm660_419: 93669a2, 7058745, 76f94db) ke tree, sesudah merge CIP. Konflik = build berhenti dengan daftar file konflik."
         type: boolean
         default: true
-      maya_extra_commits:
-        description: "Commit Maya Kernel TAMBAHAN, dipisah spasi, mis. Reflex governor dan LZO-RLE. Format: hash atau hash:SIMBOL (SIMBOL = CONFIG tanpa awalan CONFIG_ yang dibawa commit itu dan harus aktif, mis. abc1234:CPU_FREQ_GOV_REFLEX). Diambil dengan cherry-pick yang sama dengan 3 commit bawaan. Kosong = tidak ada tambahan."
-        default: ""
-        required: false
-        type: string
-      merge_maya_mem:
-        description: "Cherry-pick dari Maya Kernel: memory tuning (author RystX), LZO-RLE untuk zram, dan backport CodeLinaro/Qualcomm 'c9'. Commit dicari otomatis lewat pola (lihat env MAYA_MEM_*) kecuali maya_mem_commits diisi. Konflik non-defconfig = build berhenti dengan daftar file."
-        type: boolean
-        default: true
       maya_mem_commits:
-        description: "Kunci hash commit Maya untuk langkah di atas (dipisah spasi, hash penuh lebih aman). Kosong = cari otomatis lewat pola. Isi bila daftar otomatis di log salah/kurang."
+        description: "Cherry-pick Maya Kernel: memory tuning (RystX), LZO-RLE zram, backport CodeLinaro c9. KOSONG = cari otomatis lewat pola (daftar kandidat dicetak di log). Isi hash penuh (dipisah spasi) untuk mengunci commit. Isi 'off' untuk mematikan langkah ini."
         default: ""
         required: false
         type: string
@@ -97,18 +81,10 @@ on:
         description: "Integrasikan SUSFS Jack v2.4.0 (patch kernel-side, tertanam di workflow ini) dan aktifkan 10 opsi CONFIG_KSU_SUSFS_*."
         type: boolean
         default: true
-      susfs_kernel_patch:
-        description: "Path patch SUSFS kernel-side 4.19 (Jack), tertanam di workflow ini."
-        default: "patches/susfs_patch_to_4.19.patch"
-        type: string
       enable_fgetpriority:
         description: "Pasang fgetpriority (aerath-stuff) built-in: sembunyikan hasil getpriority/setpriority/ioprio antar-aplikasi."
         type: boolean
         default: true
-      fgetpriority_ref:
-        description: "Commit/tag aerath-stuff/fgetpriority. Default = commit be4ea47 (v0.0.4). Kosong = ujung branch default (terbaru)."
-        default: "be4ea47fa651c80a068e477d5a3627270b7bd683"
-        type: string
       lto_mode:
         description: "Mode LTO. thin (default lavender, sama dengan lavender-perf_defconfig dan zip lavender sebelumnya) = ThinLTO. full = Full LTO + Polly (lebih berat, jika ditolak Kconfig otomatis coba ThinLTO lalu tanpa LTO + diagnosis di log). none = tanpa LTO."
         type: choice
@@ -220,20 +196,20 @@ env:
   CAF_COMMIT_HINT: "4e8073f7219f40dafea4bdfe6e88b2dcf82e092c"
   CAF_REPOS: "https://git.codelinaro.org/clo/la/kernel/msm-4.19.git https://git.codelinaro.org/clo/la/kernel/msm-4.19 https://source.codeaurora.org/quic/la/kernel/msm-4.19"
   # Kosong = ujung branch terbaru. Isi (input cip_commit) = kunci ke hash tertentu.
-  CIP_PIN: ${{ inputs.cip_commit }}
+  CIP_PIN: ""
   # Area yang dikustomisasi vendor/Starlight: SETELAH merge dikembalikan ke versi tree. Perubahan CIP di sini ditulis untuk kode
   # upstream polos dan tidak cocok dengan kode tree (terbukti: schedutil up/down_rate_limit_us, glink chinfo, mbcache e_flags).
   CIP_KEEP_TREE: "kernel/sched drivers/rpmsg include/linux/rpmsg.h include/linux/rpmsg fs/mbcache.c include/linux/mbcache.h fs/ext4/xattr.c fs/ext4/xattr.h fs/ext2/xattr.c drivers/soc/qcom drivers/staging drivers/gpu/msm drivers/media/platform/msm techpack arch/arm64/boot/dts arch/arm64/configs"
 
   # --- Versi source kernel (localversion-st) ---
   # Kosong = ikut localversion-st dari source asli (dibaca di langkah bump)
-  ST_VERSION: ${{ inputs.st_version }}
+  ST_VERSION: ""
 
   # --- Commit Maya Kernel (di-cherry-pick sesudah merge CIP; urutan otomatis menurut tanggal commit) ---
   MAYA_MERGE: ${{ inputs.merge_maya == false && 'false' || 'true' }}
   MAYA_REPO: https://github.com/anythinganywantanywere/android_kernel_xiaomi_sdm660_419
   MAYA_COMMITS_BASE: "93669a2a3dedcc238eae8085b90bddcd470e43c2 7058745cc9e1fa8b4f7d5afce748bda2c10c006e 76f94db92c4d0bd067934fa5c252049b14d9f324"
-  MAYA_EXTRA_COMMITS: ${{ inputs.maya_extra_commits }}
+  MAYA_EXTRA_COMMITS: ""
   # Opsi CONFIG dari commit Maya yang HARUS ikut ke defconfig target (commit Maya hanya mengubah whyred-perf_defconfig)
   MAYA_SYNC_SYMS_BASE: "CRYPTO_LZ4KD CRYPTO_LZ4KDR"
 
@@ -249,7 +225,7 @@ env:
   # --- Maya Kernel: memory tuning (RystX) + LZO-RLE + backport CodeLinaro/Qualcomm c9 ---
   # Hash commit TIDAK dikunci di sini (belum dikonfirmasi). Pemilihan otomatis: commit yang ada di branch Maya tetapi tidak di
   # source asli, dan cocok salah satu pola di bawah. Daftar kandidat selalu dicetak di log; kunci lewat input maya_mem_commits.
-  MAYA_MEM_ENABLE: ${{ inputs.merge_maya_mem == false && 'false' || 'true' }}
+  MAYA_MEM_ENABLE: ${{ inputs.maya_mem_commits == 'off' && 'false' || 'true' }}
   MAYA_MEM_COMMITS: ${{ inputs.maya_mem_commits }}
   MAYA_MEM_AUTHOR: "RystX"
   MAYA_MEM_GREP_LZO: "lzo-rle|lzo_rle|lzo rle"
@@ -263,7 +239,7 @@ env:
 
   # --- SUSFS (Jack v2.4.0: patch kernel-side + skrip hook inline) + 10 opsi; sisi-KernelSU = bawaan driver multi-manager ---
   SUSFS_ENABLE: ${{ inputs.enable_susfs == false && 'false' || 'true' }}
-  SUSFS_KERNEL_PATCH: ${{ inputs.susfs_kernel_patch || 'patches/susfs_patch_to_4.19.patch' }}
+  SUSFS_KERNEL_PATCH: "patches/susfs_patch_to_4.19.patch"
   # Mode senyap: printk KernelSU dibungkam (KSU_NOPRINTK). 'false' untuk debug.
   # CATATAN: KSU_SUSFS_ENABLE_LOG sekarang SELALU aktif (SUSFS Jack v2.4.0 butuh makro SUSFS_LOGI_RL dari opsi itu;
   # tanpa log, fs/susfs.c gagal dikompilasi). Tidak mengubah fungsi hide SELinux.
@@ -273,7 +249,7 @@ env:
   # --- fgetpriority (aerath-stuff), built-in ---
   FGP_ENABLE: ${{ inputs.enable_fgetpriority == false && 'false' || 'true' }}
   FGP_REPO: https://github.com/aerath-stuff/fgetpriority
-  FGP_REF: ${{ inputs.fgetpriority_ref }}
+  FGP_REF: "be4ea47fa651c80a068e477d5a3627270b7bd683"
 
 jobs:
   build:
@@ -896,7 +872,7 @@ jobs:
             tail -30 /tmp/mm-pick.log
             echo "== File konflik =="; echo "$CONF"
             git cherry-pick --abort || true
-            echo "::error::Cherry-pick ${C:0:8} konflik dengan tree. Kirim daftar file di atas; atau keluarkan hash itu dari maya_mem_commits; atau matikan input merge_maya_mem."
+            echo "::error::Cherry-pick ${C:0:8} konflik dengan tree. Kirim daftar file di atas; atau keluarkan hash itu dari maya_mem_commits; atau isi input maya_mem_commits dengan 'off'."
             exit 1
           done < /tmp/mm-todo.txt
 
