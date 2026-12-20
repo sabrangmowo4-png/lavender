@@ -16,7 +16,7 @@ name: Lavender Kernel 4.19 - MultiSU + NoMount + CIP + BBR + BORE + Maple
 # ZRAM   : langkah 'Verifikasi ZRAM + kompresor' memeriksa lz4, lz4kd, lz4kdr (dan LZO-RLE bila ada) di .config, objek, dan zcomp.c.
 # Root   : driver multi-manager AmbadeuZ/KernelSU (fork manipvlator/KernelSU), UAPI 7, hook tabel syscall + SUSFS.
 # Manager (pasang SATU saja pada satu waktu; APK dikenali dari sertifikatnya):
-#   BakaSU   v1.0.0 (35345)              com.resukisu.resukisu  (MANAGER UTAMA: dipakai bila manager belum terdeteksi)
+#   BakaSU   v1.0.0 (35346)              com.resukisu.resukisu  (MANAGER UTAMA: dipakai bila manager belum terdeteksi)
 #   SukiSU Nova v3.0.0-r1 (35196)        com.sukisu.ultra
 #   KernelSU v3.3.2-8-gaa2bf79f (32775)  me.weishu.kernelsu
 #   KowSU    v3.3.2-33-g05fa1d8f (32800) com.kowx712.supermanager
@@ -57,7 +57,7 @@ on:
         type: boolean
         default: true
       maya_mem_commits:
-        description: "Cherry-pick Maya Kernel: memory tuning (RystX), LZO-RLE zram, backport CodeLinaro c9. KOSONG = cari otomatis lewat pola (daftar kandidat dicetak di log). Isi hash penuh (dipisah spasi) untuk mengunci commit. Isi 'off' untuk mematikan langkah ini."
+        description: "Cherry-pick Maya Kernel: memory tuning + backport CodeLinaro 5.15 (2 commit terkunci dari branch sienna; LZO-RLE sudah ada di source). KOSONG = pakai 2 commit itu. Isi hash penuh (dipisah spasi) untuk mengunci commit. Isi 'off' untuk mematikan langkah ini."
         default: ""
         required: false
         type: string
@@ -148,9 +148,9 @@ env:
   KSU_REF: ${{ inputs.ksu_ref || 'aa9aaef5' }}
   KSU_HOOK_MODE: syscall_table
   # Versi per manager = versionCode / versionName APK. Ubah di sini bila APK manager diperbarui.
-  VER_BAKASU_CODE: "35345"
+  VER_BAKASU_CODE: "35346"
   VER_BAKASU_TAG: "v1.0.0"
-  VER_BAKASU_FULL: "1.0.0-4-g3048ad8f"
+  VER_BAKASU_FULL: "1.0.0-5-g477ae3f9"
   VER_SUKISU_CODE: "35196"
   VER_SUKISU_TAG: "v3.0.0-r1"
   VER_SUKISU_FULL: "manager-ci-4-g936ec8d0"
@@ -168,10 +168,10 @@ env:
   VER_MIDORI_TAG: "2026.12.13"
   VER_MIDORI_FULL: "2026.12.13-33840"
   # Versi ksud di dalam APK (diekstrak dari libksud.so tiap APK). WAJIB sama dengan versionCode = angka KSU di driver.
-  KSUD_BAKASU_CODE: "35345"
+  KSUD_BAKASU_CODE: "35346"
   KSUD_SUKISU_CODE: "35196"
   KSUD_MIDORI_CODE: "33840"
-  KSUD_BAKASU_FULL: "1.0.0-4-g3048ad8f"
+  KSUD_BAKASU_FULL: "1.0.0-5-g477ae3f9"
   KSUD_SUKISU_FULL: "manager-ci-4-g936ec8d0"
   # Perluasan selinux_hide (setara commit selinux hide LineageOS): seed tipe/aturan tambahan ke daftar
   # dinamis driver (ksu_hide_type_list/ksu_hide_rule_list) + tambal blok fsck_untrusted di jalur access.
@@ -226,7 +226,11 @@ env:
   # Hash commit TIDAK dikunci di sini (belum dikonfirmasi). Pemilihan otomatis: commit yang ada di branch Maya tetapi tidak di
   # source asli, dan cocok salah satu pola di bawah. Daftar kandidat selalu dicetak di log; kunci lewat input maya_mem_commits.
   MAYA_MEM_ENABLE: ${{ inputs.maya_mem_commits == 'off' && 'false' || 'true' }}
-  MAYA_MEM_COMMITS: ${{ inputs.maya_mem_commits }}
+  # Kosong (default) = pakai 2 commit terkunci di bawah, dari branch sienna Maya: memory tuning (6bbefae) dan backport CodeLinaro 5.15 (d137e02).
+  # LZO-RLE tidak perlu di-cherry-pick: sudah ada di source asli (crypto/lzo-rle.c). Bila salah satu commit konflik, dilewati dengan peringatan (bukan menggagalkan build).
+  MAYA_MEM_COMMITS: ${{ inputs.maya_mem_commits || '6bbefae877480814a483e5e214011b7870052d9b d137e027ece026a447fb4d23d14262a47fbe4c09' }}
+  MAYA_MEM_SOFT: ${{ inputs.maya_mem_commits == '' && 'true' || 'false' }}
+  MAYA_MEM_BRANCH: sienna
   MAYA_MEM_AUTHOR: "RystX"
   MAYA_MEM_GREP_LZO: "lzo-rle|lzo_rle|lzo rle"
   MAYA_MEM_GREP_C9: "(^|[^0-9A-Za-z])c9([^0-9A-Za-z]|$)"
@@ -780,6 +784,7 @@ jobs:
           if [ -f .git/shallow ]; then retry git fetch -q --no-tags --unshallow maya "$MAYA_REF_BRANCH" || true; fi
           retry git fetch -q --no-tags origin "+refs/heads/${IN_BRANCH}:refs/remotes/origin/${IN_BRANCH}"
           retry git fetch -q --no-tags maya "+refs/heads/${MAYA_REF_BRANCH}:refs/remotes/maya/${MAYA_REF_BRANCH}"
+          retry git fetch -q --no-tags maya "+refs/heads/${MAYA_MEM_BRANCH}:refs/remotes/maya/${MAYA_MEM_BRANCH}"
           REFM="refs/remotes/maya/${MAYA_REF_BRANCH}"
           REFO="refs/remotes/origin/${IN_BRANCH}"
           TARGET_DC="arch/arm64/configs/${IN_DEFCONFIG}"
@@ -791,7 +796,7 @@ jobs:
             for H in $MAYA_MEM_COMMITS; do
               [[ "$H" =~ ^[0-9a-fA-F]{7,40}$ ]] || { echo "::error::maya_mem_commits: '$H' bukan hash commit (7-40 hex)"; exit 1; }
               FULL="$(git rev-parse -q --verify "${H}^{commit}" 2>/dev/null || true)"
-              [ -n "$FULL" ] || { echo "::error::commit $H tidak ditemukan di branch ${MAYA_REF_BRANCH} Maya. Pakai hash penuh dari branch yang sama."; exit 1; }
+              [ -n "$FULL" ] || { echo "::error::commit $H tidak ditemukan di branch ${MAYA_REF_BRANCH}/${MAYA_MEM_BRANCH} Maya. Pakai hash penuh dari salah satu branch itu."; exit 1; }
               echo "$FULL pin" >> /tmp/mm-cand.txt
             done
           else
@@ -872,6 +877,7 @@ jobs:
             tail -30 /tmp/mm-pick.log
             echo "== File konflik =="; echo "$CONF"
             git cherry-pick --abort || true
+            if [ "$MAYA_MEM_SOFT" = true ]; then echo "::warning::${C:0:8} konflik dengan tree (file: $(echo $CONF | tr '\n' ' ')), dilewati"; continue; fi
             echo "::error::Cherry-pick ${C:0:8} konflik dengan tree. Kirim daftar file di atas; atau keluarkan hash itu dari maya_mem_commits; atau isi input maya_mem_commits dengan 'off'."
             exit 1
           done < /tmp/mm-todo.txt
