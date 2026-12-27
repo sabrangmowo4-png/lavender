@@ -4460,6 +4460,8 @@ jobs:
           if [ "$REFLEX_SSG_ENABLE" = "true" ]; then
             scripts/config --file out/.config -e BLK_CGROUP \
               -e CPU_FREQ_GOV_REFLEX -e MQ_IOSCHED_SSG -e MQ_IOSCHED_SSG_CGROUP
+            # SSG jadi scheduler default (sama dengan whyred). Commit SSG hanya mengubah defconfig whyred.
+            scripts/config --file out/.config -d BFQ_DEFAULT -d MQ_KYBER_DEFAULT -e MQ_SSG_DEFAULT
           fi
 
           # --- zram + lz4kd/lz4kdr (Maya): nyalakan seluruh rantai dependensinya (built-in, kernel ini tanpa modul) ---
@@ -4475,7 +4477,7 @@ jobs:
           make "${MAKE_ARGS[@]}" olddefconfig 2>&1 | tee -a ../build.log
 
           if [ "$REFLEX_SSG_ENABLE" = "true" ]; then
-            for o in CPU_FREQ_GOV_REFLEX MQ_IOSCHED_SSG MQ_IOSCHED_SSG_CGROUP; do
+            for o in CPU_FREQ_GOV_REFLEX MQ_IOSCHED_SSG MQ_IOSCHED_SSG_CGROUP MQ_SSG_DEFAULT; do
               grep -q "^CONFIG_${o}=y" out/.config || { echo "::error::CONFIG_${o} tidak aktif setelah olddefconfig"; exit 1; }
               echo "OK      CONFIG_${o}=y"
             done
